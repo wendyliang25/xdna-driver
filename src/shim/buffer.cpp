@@ -418,13 +418,8 @@ expand(size_t size)
 
   m_bos.push_back(std::move(bo));
   m_cur_size += size;
-  
-  // Newly allocated buffer may contain dirty pages. If used as output buffer,
-  // the data in cacheline will be flushed onto memory and pollute the output
-  // from device. We perform a cache flush right after the BO is allocated to
-  // avoid this issue.
-  if (m_type == AMDXDNA_BO_SHARE)
-    sync(direction::host2device, size, cur_sz);
+  // No cache flush of the new BO here: where the device does not snoop the
+  // CPU caches, the driver writes its pages back when it creates it.
 }
 
 buffer::
