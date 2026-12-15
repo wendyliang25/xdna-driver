@@ -208,6 +208,9 @@ TEST_df_bw(device::id_type id, std::shared_ptr<device>& sdev, arg_type& arg)
 
   for (size_t i = 0; i < nwords; i++) in_p[i]  = static_cast<uint32_t>(i);
   for (size_t i = 0; i < nwords; i++) out_p[i]  = 0xdeadbeef;
+  // Write the CPU-filled output back too, or the sync after the run writes still-dirty lines over the device's data.
+  bos[IO_TEST_BO_OUTPUT].tbo->get()->sync(buffer_handle::direction::host2device,
+                                          bos[IO_TEST_BO_OUTPUT].tbo->size(), 0);
 
   constexpr int iterations = 10;
   /* Run loop — create hwctx and iterate iterations times */
