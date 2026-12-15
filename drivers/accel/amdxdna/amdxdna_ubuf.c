@@ -14,9 +14,27 @@
 #include "amdxdna_drv.h"
 #include "amdxdna_ubuf.h"
 
+/*
+ * Register the range of @va_ent for HMM tracking. Set @populate if the range
+ * has to be faulted in and flushed before the device uses it: the NPU cannot
+ * fault pages in itself, a page the application never wrote is either not
+ * mapped or mapped to the read-only zero page, which a device write cannot
+ * use, and an aie2 NPU does not snoop the CPU caches.
+ *
+ * A read-only range is populated too, for read access: the device cannot read
+ * a page that is not mapped either, and on aie2 the CPU caches of the pages it
+ * reads have to be written back. Only a VM_PFNMAP/VM_IO mapping is not, which
+ * hmm_range_fault() cannot handle. That is how exporters map a dma-buf
+ * (dma-heap system and cma, udmabuf from Linux 6.11, DRM GEM shmem): its
+ * memory has to be imported as a BO from the dma-buf fd, not passed as a user
+ * pointer to its mmap(). Pages such an exporter maps lazily stay missing until
+ * the CPU touches them, and once the exporter moves or evicts the buffer, the
+ * driver cannot fault it in again.
+ */
 static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 				     struct amdxdna_gem_obj *abo,
-				     struct amdxdna_drm_va_entry *va_ent)
+				     struct amdxdna_drm_va_entry *va_ent,
+				     bool *populate)
 {
 	struct vm_area_struct *vma;
 	int ret;
@@ -31,11 +49,36 @@ static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 
 	ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr, va_ent->len,
 				   vma->vm_flags & VM_WRITE);
-	if (!ret && !(vma->vm_flags & (VM_PFNMAP | VM_IO)))
-		amdxdna_mark_map_invalid(abo);
+	*populate = !(vma->vm_flags & (VM_PFNMAP | VM_IO));
 
 unlock:
 	mmap_write_unlock(client->mm);
+
+	return ret;
+}
+
+/*
+ * Fail if the range was unmapped while the BO was created: an unmapped range
+ * is never faulted in again, so the BO could not be used. Any other
+ * invalidation meanwhile only marked the range invalid, as the BO has no
+ * hmm_ctx before it is opened: opening it queues it for the next submit.
+ */
+static int amdxdna_ubuf_check_mapped(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	struct amdxdna_umap *mapp;
+	int ret = 0;
+
+	down_write(&xdna->notifier_lock);
+	if (list_empty(&abo->mem.umap_list))
+		ret = -EFAULT;
+	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
+		if (mapp->unmapped) {
+			ret = -EFAULT;
+			break;
+		}
+	}
+	up_write(&xdna->notifier_lock);
 
 	return ret;
 }
@@ -75,6 +118,7 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 	struct amdxdna_dev *xdna = client->xdna;
 	struct amdxdna_drm_va_entry *va_ent;
 	struct amdxdna_gem_obj *abo;
+	bool populate = false;
 	size_t bufsize;
 	long ret;
 
@@ -123,9 +167,34 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 	to_gobj(abo)->funcs = &amdxdna_gem_ubuf_obj_funcs;
 	drm_gem_private_object_init(&xdna->ddev, to_gobj(abo), bufsize);
 
-	ret = amdxdna_ubuf_hmm_register(client, abo, va_ent);
+	ret = amdxdna_ubuf_hmm_register(client, abo, va_ent, &populate);
 	if (ret)
 		goto put_obj;
+
+	/*
+	 * Fault the range in with hmm_range_fault(), with write access if it is
+	 * writable, and flush it, the way a submit faults an invalidated range
+	 * in, after its notifier is registered so that any later change is
+	 * seen. The range ends up valid, unless it changes after the fault. A
+	 * failure (out of memory, the range unmapped or made read-only
+	 * meanwhile, SIGBUS, poisoned page, memory that cannot be flushed,
+	 * fatal signal) means the device cannot use the buffer as registered,
+	 * so fail the BO.
+	 */
+	if (populate) {
+		ret = amdxdna_hmm_populate(abo);
+		if (ret) {
+			XDNA_DBG(xdna, "Populate user buffer 0x%llx len 0x%llx failed, ret %ld",
+				 va_ent->vaddr, va_ent->len, ret);
+			goto put_obj;
+		}
+	}
+
+	ret = amdxdna_ubuf_check_mapped(abo);
+	if (ret) {
+		XDNA_DBG(xdna, "User buffer 0x%llx unmapped during creation", va_ent->vaddr);
+		goto put_obj;
+	}
 
 	kvfree(va_ent);
 

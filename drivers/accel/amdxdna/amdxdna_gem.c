@@ -650,8 +650,8 @@ static void amdxdna_gem_dev_obj_free(struct drm_gem_object *gobj)
 }
 
 /*
- * Mark the umap covering @vma invalid, or every umap of @abo when @vma is NULL,
- * and queue @abo so the next submit faults the ranges in.
+ * Mark the umap covering @vma invalid and queue @abo so the next submit faults
+ * the range in.
  */
 static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 				      struct vm_area_struct *vma)
@@ -664,19 +664,12 @@ static void amdxdna_mark_mapp_invalid(struct amdxdna_gem_obj *abo,
 		list_add_tail(&abo->node, &abo->hmm_ctx->bo_invalid_list);
 	abo->mem.map_invalid = true;
 	list_for_each_entry(mapp, &abo->mem.umap_list, node) {
-		if (!vma) {
-			mapp->invalid = true;
-		} else if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
+		if (compare_range(mapp, vma->vm_mm, vma->vm_start, vma->vm_end)) {
 			mapp->invalid = true;
 			break;
 		}
 	}
 	up_write(&xdna->notifier_lock);
-}
-
-void amdxdna_mark_map_invalid(struct amdxdna_gem_obj *abo)
-{
-	amdxdna_mark_mapp_invalid(abo, NULL);
 }
 
 static int amdxdna_insert_pages(struct amdxdna_gem_obj *abo,
@@ -2297,6 +2290,36 @@ put_mm:
 	mmput(mm);
 	/* hmm_range_fault_unlocked_timeout() gives -EBUSY when out of time. */
 	return ret == -EBUSY ? -ETIME : ret;
+}
+
+/*
+ * Fault every range of @abo in now, and flush it, as the next submit would, so
+ * that the device finds present pages with the access the range asks for, and
+ * what the kernel wrote to them here (zeroed a new page, copied one to break
+ * copy-on-write) in memory. The flush is for the x86 aie2 parts only, see
+ * amdxdna_hmm_needs_flush(). There every user pointer BO is flushed here,
+ * whatever user space does: SYNC_BO cannot flush one, as the driver has no
+ * mapping of its pages, and an application flushing the range itself before
+ * its first submit is not something to rely on. The caller must not hold
+ * mmap_lock.
+ */
+int amdxdna_hmm_populate(struct amdxdna_gem_obj *abo)
+{
+	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
+	struct amdxdna_umap *mapp;
+
+	down_write(&xdna->notifier_lock);
+	list_for_each_entry(mapp, &abo->mem.umap_list, node)
+		mapp->invalid = true;
+	up_write(&xdna->notifier_lock);
+
+	/*
+	 * No limit on the passes over the range: a large range may take long
+	 * to fault in, and creating the BO is worth waiting for. A chunk that
+	 * keeps being invalidated still times out, and a fatal signal ends
+	 * the wait.
+	 */
+	return amdxdna_populate_range(abo, 0);
 }
 
 int amdxdna_client_populate_ranges(struct amdxdna_client *client)
