@@ -33,26 +33,43 @@
  * pointer to its mmap(). Pages such an exporter maps lazily stay missing until
  * the CPU touches them, and once the exporter moves or evicts the buffer, the
  * driver cannot fault it in again.
+ *
+ * The range may span several VMAs, as long as they cover it with no hole and
+ * map the same memory: one file, or anonymous memory. A VMM builds a guest
+ * buffer that way, by mremap()ing the guest memory slices that back it next
+ * to each other. It is writable only if all of them are, and populated only if
+ * none is VM_PFNMAP/VM_IO. The same memory keeps one answer, for the whole
+ * range, to whether its pages are in the kernel's direct map, see
+ * amdxdna_hmm_flush_range().
  */
 static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 				     struct amdxdna_gem_obj *abo,
 				     struct amdxdna_drm_va_entry *va_ent,
 				     bool *populate)
 {
+	unsigned long addr, end = va_ent->vaddr + va_ent->len;
 	struct vm_area_struct *vma;
+	struct file *file = NULL;
+	bool writable = true;
 	int ret;
 
+	*populate = true;
 	mmap_write_lock(client->mm);
-	vma = find_vma(client->mm, va_ent->vaddr);
-	if (!vma || vma->vm_start > va_ent->vaddr ||
-	    vma->vm_end - va_ent->vaddr < va_ent->len) {
-		ret = -EINVAL;
-		goto unlock;
+	for (addr = va_ent->vaddr; addr < end; addr = vma->vm_end) {
+		vma = vma_lookup(client->mm, addr);
+		if (!vma || (addr != va_ent->vaddr && vma->vm_file != file)) {
+			ret = -EINVAL;
+			goto unlock;
+		}
+		file = vma->vm_file;
+		if (!(vma->vm_flags & VM_WRITE))
+			writable = false;
+		if (vma->vm_flags & (VM_PFNMAP | VM_IO))
+			*populate = false;
 	}
 
 	ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr, va_ent->len,
-				   vma->vm_flags & VM_WRITE);
-	*populate = !(vma->vm_flags & (VM_PFNMAP | VM_IO));
+				   writable);
 
 unlock:
 	mmap_write_unlock(client->mm);

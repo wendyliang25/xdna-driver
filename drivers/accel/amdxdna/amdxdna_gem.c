@@ -2008,9 +2008,9 @@ static void amdxdna_flush_batch_add(struct amdxdna_flush_batch *b, struct page *
  * unflushed, and user space cannot flush it either. Whether a page is in
  * the direct map depends on the memory of the whole mapping, not on the page:
  * memfd_secret() takes all its pages out of it, and other user memory stays in
- * it while it is mapped. The range was registered within one VMA, and the
- * pieces a split leaves keep its memory, so its first page tells for all of
- * them.
+ * it while it is mapped. The VMAs a range was registered over map the same
+ * memory, one file or anonymous memory, and so do the pieces a split leaves,
+ * so its first page tells for all of them.
  */
 #define AMDXDNA_FLUSH_BATCH	512	/* pages flushed per notifier_lock hold */
 
