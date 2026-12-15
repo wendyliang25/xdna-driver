@@ -9,6 +9,7 @@
 #include <linux/iosys-map.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
+#include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
@@ -16,6 +17,36 @@
 #include "amdxdna_gem.h"
 #include "amdxdna_drv.h"
 #include "amdxdna_ubuf.h"
+
+/*
+ * Check that the VMAs of @mm cover the range of @va_ent with no hole and map
+ * the same memory, see amdxdna_ubuf_hmm_register(). Set @writable if all of
+ * them are writable, and @pfnmap if one is VM_PFNMAP or VM_IO. The caller
+ * holds the mmap lock.
+ */
+static int amdxdna_ubuf_check_vmas(struct mm_struct *mm,
+				   struct amdxdna_drm_va_entry *va_ent,
+				   bool *writable, bool *pfnmap)
+{
+	unsigned long addr, end = va_ent->vaddr + va_ent->len;
+	struct vm_area_struct *vma;
+	struct file *file = NULL;
+
+	*writable = true;
+	*pfnmap = false;
+	for (addr = va_ent->vaddr; addr < end; addr = vma->vm_end) {
+		vma = vma_lookup(mm, addr);
+		if (!vma || (addr != va_ent->vaddr && vma->vm_file != file))
+			return -EINVAL;
+		file = vma->vm_file;
+		if (!(vma->vm_flags & VM_WRITE))
+			*writable = false;
+		if (vma->vm_flags & (VM_PFNMAP | VM_IO))
+			*pfnmap = true;
+	}
+
+	return 0;
+}
 
 /*
  * Register the range of @va_ent for HMM tracking. Set @populate if the range
@@ -47,32 +78,16 @@ static int amdxdna_ubuf_hmm_register(struct amdxdna_client *client,
 				     struct amdxdna_drm_va_entry *va_ent,
 				     bool *populate)
 {
-	unsigned long addr, end = va_ent->vaddr + va_ent->len;
-	struct vm_area_struct *vma;
-	struct file *file = NULL;
-	bool writable = true;
+	bool writable, pfnmap;
 	int ret;
 
-	*populate = true;
 	mmap_write_lock(client->mm);
-	for (addr = va_ent->vaddr; addr < end; addr = vma->vm_end) {
-		vma = vma_lookup(client->mm, addr);
-		if (!vma || (addr != va_ent->vaddr && vma->vm_file != file)) {
-			ret = -EINVAL;
-			goto unlock;
-		}
-		file = vma->vm_file;
-		if (!(vma->vm_flags & VM_WRITE))
-			writable = false;
-		if (vma->vm_flags & (VM_PFNMAP | VM_IO))
-			*populate = false;
-	}
-
-	ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr, va_ent->len,
-				   writable);
-
-unlock:
+	ret = amdxdna_ubuf_check_vmas(client->mm, va_ent, &writable, &pfnmap);
+	if (!ret)
+		ret = amdxdna_hmm_register(abo, client->mm, va_ent->vaddr,
+					   va_ent->len, writable);
 	mmap_write_unlock(client->mm);
+	*populate = !pfnmap;
 
 	return ret;
 }
@@ -116,7 +131,14 @@ static void amdxdna_gem_ubuf_obj_free(struct drm_gem_object *gobj)
 	list_del_init(&abo->node);
 	up_write(&xdna->notifier_lock);
 
-	/* Pages pinned for a kernel mapping, see amdxdna_ubuf_pin(). */
+	/* Without PASID, see amdxdna_ubuf_pin_iova(). */
+	amdxdna_dma_unmap_bo(xdna, abo);
+	if (abo->mem.sgt) {
+		sg_free_table(abo->mem.sgt);
+		kfree(abo->mem.sgt);
+	}
+
+	/* Pinned pages, see amdxdna_ubuf_pin(). */
 	if (abo->mem.kva)
 		vunmap(abo->mem.kva);
 	/*
@@ -171,27 +193,29 @@ static const struct drm_gem_object_funcs amdxdna_gem_ubuf_obj_funcs = {
 };
 
 /*
- * Pin the pages of a DEV_HEAP or CMD user pointer BO for a kernel mapping: the
- * driver reads and writes those through a kernel virtual address (commands,
- * and the DEV BOs carved out of a heap), as for the shmem BOs of these types.
- * A guest's virtio-gpu driver passes guest memory this way.
+ * Pin the pages of a user pointer BO, for @write access, and map them in the
+ * kernel if @kmap: the driver reads and writes a DEV_HEAP or CMD BO through a
+ * kernel virtual address (commands, and the DEV BOs carved out of a heap), as
+ * for the shmem BOs of these types. A guest's virtio-gpu driver passes guest
+ * memory this way. Without PASID every user pointer BO is pinned, see
+ * amdxdna_ubuf_pin_iova().
  *
  * The pin is long-term and lasts until the BO is freed: amdxdna_gem_vmap()
  * keeps the mapping that long too. Pinning in .vmap instead would not pin for
  * any less, and would fault the range in with abo->lock held: faulting can
  * enter reclaim, whose MMU notifiers wait for every running job of the
  * client, all with the lock held. The range's notifier is registered before
- * and the range is faulted in after, over the pinned pages: they are the ones
- * the device reaches through PASID. A long-term pin keeps them from being
- * migrated, freed, merged by KSM or shared with a fork() child. Reclaim may
- * still unmap a shmem page, which invalidates the range; the next submit
- * faults the same page back in. Only the application itself can make its range
- * map other pages, by unmapping or discarding it (munmap(), MADV_DONTNEED, a
- * hole punched in a memfd), which leaves the kernel mapping on the old pages.
- * Charged to RLIMIT_MEMLOCK, as pinned user pointer BOs were.
+ * and, with PASID, the range is faulted in after, over the pinned pages: they
+ * are the ones the device reaches through PASID. A long-term pin keeps them
+ * from being migrated, freed, merged by KSM or shared with a fork() child.
+ * Reclaim may still unmap a shmem page, which invalidates the range; the next
+ * submit faults the same page back in. Only the application itself can make
+ * its range map other pages, by unmapping or discarding it (munmap(),
+ * MADV_DONTNEED, a hole punched in a memfd), which leaves the kernel mapping,
+ * and without PASID the device's, on the old pages. Charged to RLIMIT_MEMLOCK.
  */
 static int amdxdna_ubuf_pin(struct amdxdna_gem_obj *abo,
-			    struct amdxdna_drm_va_entry *va_ent)
+			    struct amdxdna_drm_va_entry *va_ent, bool write, bool kmap)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
 	unsigned long npages = va_ent->len >> PAGE_SHIFT;
@@ -220,7 +244,8 @@ static int amdxdna_ubuf_pin(struct amdxdna_gem_obj *abo,
 	if (!pages)
 		return -ENOMEM;
 
-	pinned = pin_user_pages_fast(va_ent->vaddr, npages, FOLL_WRITE | FOLL_LONGTERM, pages);
+	pinned = pin_user_pages_fast(va_ent->vaddr, npages,
+				     (write ? FOLL_WRITE : 0) | FOLL_LONGTERM, pages);
 	if (pinned != npages) {
 		if (pinned > 0)
 			unpin_user_pages(pages, pinned);
@@ -229,6 +254,8 @@ static int amdxdna_ubuf_pin(struct amdxdna_gem_obj *abo,
 	}
 	abo->mem.pages = pages;
 	abo->mem.nr_pages = npages;
+	if (!kmap)
+		return 0;
 
 	/*
 	 * Map the pages here too, with no lock held. Mapped on first use, from
@@ -241,6 +268,55 @@ static int amdxdna_ubuf_pin(struct amdxdna_gem_obj *abo,
 	if (!abo->mem.kva)
 		return -ENOMEM;
 
+	return 0;
+}
+
+/*
+ * Without PASID, the device reaches a user pointer BO through the driver's
+ * own IOMMU domain (force_iova), which maps the pages it is given, not the
+ * range: pin them until the BO is freed, with write access only if every VMA
+ * of the range is writable (the device mapping is read-only otherwise), and
+ * build the table amdxdna_dma_map_bo() maps when the BO is opened. Flush the
+ * pages, as for any new BO: nothing faults them in or flushes them at submit.
+ *
+ * No MMU notifier follows the range: if the application makes it map other
+ * pages (munmap(), MADV_DONTNEED), the device keeps using the pinned ones, as
+ * with any pinned user pointer.
+ */
+static int amdxdna_ubuf_pin_iova(struct amdxdna_client *client,
+				 struct amdxdna_gem_obj *abo,
+				 struct amdxdna_drm_va_entry *va_ent, bool kmap)
+{
+	struct amdxdna_dev *xdna = client->xdna;
+	bool writable, pfnmap;
+	struct sg_table *sgt;
+	int ret;
+
+	mmap_read_lock(client->mm);
+	ret = amdxdna_ubuf_check_vmas(client->mm, va_ent, &writable, &pfnmap);
+	mmap_read_unlock(client->mm);
+	if (ret)
+		return ret;
+
+	/* The driver writes a DEV_HEAP or CMD BO itself. */
+	abo->readonly = !writable;
+	ret = amdxdna_ubuf_pin(abo, va_ent, writable || kmap, kmap);
+	if (ret)
+		return ret;
+
+	sgt = kzalloc_obj(*sgt);
+	if (!sgt)
+		return -ENOMEM;
+
+	ret = sg_alloc_table_from_pages(sgt, abo->mem.pages, abo->mem.nr_pages,
+					0, abo->mem.size, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ret;
+	}
+	abo->mem.sgt = sgt;
+
+	amdxdna_flush_new_pages(xdna, abo->mem.pages, abo->mem.nr_pages);
 	return 0;
 }
 
@@ -257,7 +333,12 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 	size_t bufsize;
 	long ret;
 
-	if (!amdxdna_pasid_on(client))
+	/*
+	 * Without PASID, only an IOMMU domain of the driver's own can map the
+	 * pages of a user range for the device; the device would need
+	 * physically contiguous memory otherwise.
+	 */
+	if (!amdxdna_pasid_on(client) && !amdxdna_iova_on(xdna))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	/*
@@ -313,6 +394,17 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 	to_gobj(abo)->funcs = &amdxdna_gem_ubuf_obj_funcs;
 	drm_gem_private_object_init(&xdna->ddev, to_gobj(abo), bufsize);
 
+	if (!amdxdna_pasid_on(client)) {
+		ret = amdxdna_ubuf_pin_iova(client, abo, va_ent, kmap);
+		if (ret) {
+			XDNA_DBG(xdna, "Pin user buffer 0x%llx len 0x%llx failed, ret %ld",
+				 va_ent->vaddr, va_ent->len, ret);
+			goto put_obj;
+		}
+		kvfree(va_ent);
+		return abo;
+	}
+
 	ret = amdxdna_ubuf_hmm_register(client, abo, va_ent, &populate);
 	if (ret)
 		goto put_obj;
@@ -324,7 +416,7 @@ struct amdxdna_gem_obj *amdxdna_alloc_ubuf_bo(struct amdxdna_client *client,
 	 * to fault in and flush whole again.
 	 */
 	if (kmap) {
-		ret = amdxdna_ubuf_pin(abo, va_ent);
+		ret = amdxdna_ubuf_pin(abo, va_ent, true, true);
 		if (ret) {
 			XDNA_DBG(xdna, "Pin user buffer 0x%llx len 0x%llx failed, ret %ld",
 				 va_ent->vaddr, va_ent->len, ret);

@@ -1227,7 +1227,7 @@ static bool amdxdna_needs_flush(struct amdxdna_dev *xdna)
 static int amdxdna_gem_shmem_flush_new(struct amdxdna_gem_obj *abo)
 {
 	struct amdxdna_dev *xdna = to_xdna_dev(to_gobj(abo)->dev);
-	unsigned long i, npages = to_gobj(abo)->size >> PAGE_SHIFT;
+	unsigned long npages = to_gobj(abo)->size >> PAGE_SHIFT;
 	int ret;
 
 	if (!amdxdna_needs_flush(xdna))
@@ -1249,11 +1249,7 @@ static int amdxdna_gem_shmem_flush_new(struct amdxdna_gem_obj *abo)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < npages; i += 512) {
-		drm_clflush_pages(&abo->base.pages[i], min(npages - i, 512UL));
-		cond_resched();
-	}
-
+	amdxdna_flush_new_pages(xdna, abo->base.pages, npages);
 	return 0;
 }
 
@@ -1739,6 +1735,8 @@ static int amdxdna_flush_bo(struct amdxdna_gem_obj *abo, u64 offset, u64 size)
 		drm_clflush_sg(abo->base.sgt);
 	else if (abo->base.pages)
 		drm_clflush_pages(&abo->base.pages[first], nr_pages);
+	else if (abo->mem.pages)
+		drm_clflush_pages(&abo->mem.pages[first], nr_pages);
 	else
 		return -EINVAL;
 
@@ -1974,6 +1972,30 @@ static void amdxdna_flush_batch_add(struct amdxdna_flush_batch *b, struct page *
 	b->pages[b->n++] = page;
 	if (b->n == ARRAY_SIZE(b->pages))
 		amdxdna_flush_batch_end(b);
+}
+
+/*
+ * Write @npages pages of a new BO back from the CPU caches, where the device
+ * needs that, see amdxdna_gem_shmem_flush_new(). The pages are the BO's, or
+ * pinned, so they cannot change meanwhile. A read-only user range the
+ * application never wrote pins the zero page over and over: it is flushed
+ * once, see struct amdxdna_flush_batch.
+ */
+void amdxdna_flush_new_pages(struct amdxdna_dev *xdna, struct page **pages,
+			     unsigned long npages)
+{
+	struct amdxdna_flush_batch b = {};
+	unsigned long i;
+
+	if (!amdxdna_needs_flush(xdna))
+		return;
+
+	for (i = 0; i < npages; i++) {
+		amdxdna_flush_batch_add(&b, pages[i]);
+		if (!((i + 1) % 512))
+			cond_resched();
+	}
+	amdxdna_flush_batch_end(&b);
 }
 
 /*
