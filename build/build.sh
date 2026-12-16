@@ -21,6 +21,9 @@ Options:
   -hello_umq               Hello UMQ Memory Test
   -npu3a                   Use iommu bypass magic to FW on npu3a attach
   -dir                     Download directory if apply
+  -builddir <dir>          Build in <dir> instead of Debug/ or Release/ in the
+                           current directory, e.g. one per distro release;
+                           amdxdna_bins goes next to <dir> unless -dir is given
   -nokmod                  Don't build or install the kernel module
   -novxdna                 Don't build vxdna library
   -vxdna_test              Build and run vxdna unit tests (-novxdna disable this option)
@@ -44,11 +47,17 @@ is_not_option_or_empty()
   return 0
 }
 
+# Directory of a $1 (Debug or Release) build: -builddir, or $1 by default.
+build_dir_of()
+{
+  echo "${build_dir:-$1}"
+}
+
 build_targets()
 {
   BUILD_TYPE=$1
-  mkdir -p $BUILD_TYPE
-  cd  $BUILD_TYPE
+  mkdir -p "$(build_dir_of $BUILD_TYPE)"
+  pushd "$(build_dir_of $BUILD_TYPE)" > /dev/null
   if [[ $nocmake == 0 ]]; then
     # Some git submodule dir's ownershipt may not be right, fix it
     # so that cmake generation can be done properly
@@ -57,22 +66,22 @@ build_targets()
   fi
   time make -j $njobs $verbose DESTDIR=$PWD install
 
-  cd ..
+  popd > /dev/null
 }
 
 package_targets()
 {
   BUILD_TYPE=$1
 
-  if [ ! -d $BUILD_TYPE ]; then
+  if [ ! -d "$(build_dir_of $BUILD_TYPE)" ]; then
     echo "Nothing to be done for $BUILD_TYPE build"
     return
   fi
 
-  cd  $BUILD_TYPE
+  pushd "$(build_dir_of $BUILD_TYPE)" > /dev/null
   time make -j $njobs $verbose DESTDIR=$PWD package
 
-  cd ..
+  popd > /dev/null
 }
 
 download_url()
@@ -121,8 +130,8 @@ run_vxdna_tests_func()
     return
   fi
 
-  if [ ! -d $BUILD_TYPE ]; then
-    echo "Build directory $BUILD_TYPE not found. Skipping tests."
+  if [ ! -d "$(build_dir_of $BUILD_TYPE)" ]; then
+    echo "Build directory $(build_dir_of $BUILD_TYPE) not found. Skipping tests."
     return
   fi
 
@@ -132,7 +141,7 @@ run_vxdna_tests_func()
   echo "========================================"
   echo ""
 
-  TEST_BINARY="$BUILD_TYPE/src/vxdna/tests/vaccel_tests"
+  TEST_BINARY="$(build_dir_of $BUILD_TYPE)/src/vxdna/tests/vaccel_tests"
 
   if [ ! -f "$TEST_BINARY" ]; then
     echo "WARNING: Test binary not found at $TEST_BINARY"
@@ -194,6 +203,7 @@ build_vxdna=1
 run_vxdna_tests=0
 njobs=`grep -c ^processor /proc/cpuinfo`
 download_dir=
+build_dir=
 xrt_install_prefix="/opt/xilinx/xrt"
 hello_umq=n
 
@@ -247,6 +257,14 @@ while [ $# -gt 0 ]; do
       ;;
     -dir)
       download_dir=$2
+      shift
+      ;;
+    -builddir)
+      if ! is_not_option_or_empty "${2:-}"; then
+        echo "-builddir needs a directory"
+        usage_and_exit
+      fi
+      build_dir=$2
       shift
       ;;
     -install_prefix)
@@ -304,11 +322,19 @@ fi
 if [[ ! -z "$download_dir" ]]; then
   echo "Specified download directory is $download_dir"
   DOWNLOAD_BINS_DIR=$download_dir
+elif [[ ! -z "$build_dir" ]]; then
+  # CMake looks for it next to the build directory (CMake/native.cmake).
+  DOWNLOAD_BINS_DIR=$(dirname "$build_dir")/amdxdna_bins
+  XBUTIL_VALIDATE_BINS_DIR=$DOWNLOAD_BINS_DIR/download_raw/xbutil_validate/bins
 fi
 
 if [[ $clean == 1 ]]; then
   echo "Only clean the build directory, will not perform other options if apply"
-  rm -rf $DEBUG_BUILD_TYPE $RELEASE_BUILD_TYPE
+  if [[ ! -z "$build_dir" ]]; then
+    rm -rf "$build_dir"
+  else
+    rm -rf $DEBUG_BUILD_TYPE $RELEASE_BUILD_TYPE
+  fi
   if [[ $distclean == 1 ]]; then
     rm -rf ${DOWNLOAD_BINS_DIR}
   fi
